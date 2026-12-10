@@ -208,7 +208,7 @@ private:
     };
     Upstream& upstream_for(const Instance& inst);
     void forward_to(Instance& inst, HttpRequest up, std::shared_ptr<HttpConnection> conn,
-                    const ExecContext& ctx, std::string request_id, int attempt);
+                    const ExecContext& ctx, bool service_guest, std::string request_id, int attempt);
     void answer_problem(const std::shared_ptr<HttpConnection>& conn, const ExecContext& ctx,
                         int status, std::string_view slug, std::string_view title,
                         std::string_view detail, std::string_view path,
@@ -346,7 +346,8 @@ private:
     /// X-Forwarded-For (the incoming one from nginx, else the peer), X-Forwarded-
     /// Proto https, X-Gateway-Worker, a fresh X-Request-Id (the client's, if
     /// any, moves to X-Client-Request-Id). Returns the X-Request-Id it set.
-    std::string shape_upstream(HttpRequest& up, std::string_view at) const;
+    std::string shape_upstream(HttpRequest& up, std::string_view at, bool service_guest) const;
+    static bool accept_guest_response(const HttpResponse& response, std::string_view token);
     /// The module's answer before it reaches the client: Set-Cookie of
     /// the module dropped (cookies are set by refresh only), X-Request-Id
     /// forced to ours.

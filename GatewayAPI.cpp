@@ -1279,7 +1279,8 @@ void GatewayAPI::execute(const HttpRequest& req, std::shared_ptr<HttpConnection>
                          const std::string& payload, const ResultShaping& shaping)
 {
     ExecContext ctx = incoming;
-    if (ctx.auth_type == AuthType::none && is_guest_request(req)) {
+    const bool service_guest = ctx.auth_type == AuthType::none && is_guest_request(req);
+    if (service_guest) {
         if (!guest_token_->valid()) {
             HttpResponse r;
             guest_unavailable(r, req.path, {});
@@ -1317,7 +1318,7 @@ void GatewayAPI::execute(const HttpRequest& req, std::shared_ptr<HttpConnection>
     const std::string at = (ctx.auth_type == AuthType::bearer || ctx.refreshed) ? ctx.auth.token : std::string{};
 
     HttpRequest up = req;
-    auto request_id = shape_upstream(up, at);
+    auto request_id = shape_upstream(up, at, service_guest);
 
     bool covered = false;
     auto* inst = pick_instance(req.path, {}, covered);
@@ -1335,7 +1336,7 @@ void GatewayAPI::execute(const HttpRequest& req, std::shared_ptr<HttpConnection>
             answer_problem(conn, ctx, 404, "no-route", "Not Found", "no prefix covers the path", req.path, request_id);
         return;
     }
-    forward_to(*inst, std::move(up), std::move(conn), ctx, std::move(request_id), 1);
+    forward_to(*inst, std::move(up), std::move(conn), ctx, service_guest, std::move(request_id), 1);
 }
 
 // ─── API v1 routes (README § API v1 routes) ──────────────────────────────────
@@ -1446,7 +1447,7 @@ GatewayAPI::Upstream& GatewayAPI::upstream_for(const Instance& inst)
 }
 
 void GatewayAPI::forward_to(Instance& inst, HttpRequest up, std::shared_ptr<HttpConnection> conn,
-                            const ExecContext& ctx, std::string request_id, int attempt)
+                            const ExecContext& ctx, bool service_guest, std::string request_id, int attempt)
 {
     auto& upstream = upstream_for(inst);
     ++inst.in_flight;
@@ -1477,15 +1478,30 @@ void GatewayAPI::forward_to(Instance& inst, HttpRequest up, std::shared_ptr<Http
     };
 
     upstream.proxy->forward(*up_ptr,
-        [this, conn, ctx, request_id, settle](const HttpResponse& from_module) {
+        [conn, ctx, service_guest, path, request_id, settle](const HttpResponse& from_module) {
             if (auto* i = settle()) i->conn_errors = 0;   // a successful answer resets the passive counter
+            // The guest session handler replaces a 401 and retires the session.
+            // Other guest answers must pass validation before shaping.
+            if (service_guest && from_module.status_code() != 401 &&
+                !accept_guest_response(from_module, ctx.auth.token)) {
+                HttpResponse problem;
+                reply_problem(problem, 502, "invalid-upstream-response", "Bad Gateway",
+                              "the module response could not be forwarded", path, request_id);
+                conn->send_response(problem);
+                return;
+            }
             HttpResponse r = from_module;
+            if (service_guest) {
+                for (const auto& [name, value] : from_module.headers())
+                    if (::strcasecmp(name.c_str(), "Set-Cookie") == 0)
+                        r.del_header(name);
+            }
             shape_downstream(r, request_id);
             apply_refresh_cookies(r, ctx);
             if (ctx.finish) ctx.finish(r, {});
             conn->send_response(r);
         },
-        [this, conn, ctx, request_id, settle, up_ptr, module, instance, address, path, attempt](const HttpProxy::ForwardFailure& f) {
+        [this, conn, ctx, service_guest, request_id, settle, up_ptr, module, instance, address, path, attempt](const HttpProxy::ForwardFailure& f) {
             auto* i = settle();
             const std::string why(f.message);
             if (!f.request_sent) {
@@ -1500,7 +1516,7 @@ void GatewayAPI::forward_to(Instance& inst, HttpRequest up, std::shared_ptr<Http
                     // Avoid by address, not by row: the row may be gone already
                     // (swept, or re-registered at the same dead address).
                     if (auto* other = pick_instance(path, address, covered)) {
-                        forward_to(*other, std::move(*up_ptr), conn, ctx, request_id, 2);
+                        forward_to(*other, std::move(*up_ptr), conn, ctx, service_guest, request_id, 2);
                         return;
                     }
                 }
@@ -1616,7 +1632,7 @@ GatewayAPI::Instance* GatewayAPI::pick_instance(std::string_view path, std::stri
     return tied[rr_++ % tied.size()];
 }
 
-std::string GatewayAPI::shape_upstream(HttpRequest& up, std::string_view at) const
+std::string GatewayAPI::shape_upstream(HttpRequest& up, std::string_view at, bool service_guest) const
 {
     auto lower = [](std::string_view v) {
         std::string out(v);
@@ -1639,6 +1655,7 @@ std::string GatewayAPI::shape_upstream(HttpRequest& up, std::string_view at) con
             lk == "proxy-connection" || lk == "host")
             continue;
         if (lk == "cookie") continue;                       // always off
+        if (service_guest && lk == "accept-encoding") continue;
         if (lk == "x-request-id") { client_request_id = v; continue; }
         if (lk == "x-client-request-id") continue;          // ours to set
         if (lk == "x-forwarded-for") { forwarded_for = v; continue; }   // the last header wins, its last element below
@@ -1651,6 +1668,8 @@ std::string GatewayAPI::shape_upstream(HttpRequest& up, std::string_view at) con
         kept.emplace_back("Authorization", fmt::format("Bearer {}", at));
     else if (!authorization.empty())
         kept.emplace_back("Authorization", std::move(authorization));   // Basic/Session/Secret as they are
+    if (service_guest)
+        kept.emplace_back("Accept-Encoding", "identity");
 
     auto request_id = new_uuid();
     kept.emplace_back("X-Request-Id", request_id);
@@ -1680,12 +1699,19 @@ std::string GatewayAPI::shape_upstream(HttpRequest& up, std::string_view at) con
     return request_id;
 }
 
+bool GatewayAPI::accept_guest_response(const HttpResponse& response, std::string_view token)
+{
+    for (const auto& [name, value] : response.headers())
+        if (::strcasecmp(name.c_str(), "Content-Encoding") == 0 &&
+            ::strcasecmp(value.c_str(), "identity") != 0)
+            return false;
+
+    // Check the representation that would go on the wire, including the status line.
+    return !token.empty() && response.serialize().find(token) == std::string::npos;
+}
+
 void GatewayAPI::shape_downstream(HttpResponse& r, std::string_view request_id)
 {
-    // HttpResponse has no header enumeration and del_header is case-sensitive:
-    // the canonical spelling is what most HTTP stacks (Go's net/http among
-    // them) write. A case-insensitive sweep needs a headers() accessor in
-    // libapostol; until then these two.
     r.del_header("Set-Cookie");
     r.del_header("set-cookie");
     r.set_header("X-Request-Id", std::string(request_id));

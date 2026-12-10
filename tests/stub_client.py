@@ -1903,7 +1903,8 @@ async def scenario_v1_route(gw, tok, route):
                   and p.get("detail") == err.get("message"), f"the twin's identifier kept: {err.get('error')}")
 
 
-async def scenario_guest_routes(gw, tok, route):
+async def scenario_guest_routes(gw, tok, route, response_fixture):
+    import gzip
     from http.client import HTTPConnection
 
     print("21. guest route authorization")
@@ -1914,6 +1915,9 @@ async def scenario_guest_routes(gw, tok, route):
     # Keep the received authorization in memory for assertions. Never echo it.
     seen = []
     force_refusal = False
+    fixture_marker = b"guest-response-test-marker"
+    reply_body = b""
+    reply_headers = b""
 
     async def respond(reader, writer):
         head = (await reader.readuntil(b"\r\n\r\n")).decode()
@@ -1921,7 +1925,8 @@ async def scenario_guest_routes(gw, tok, route):
                      if line.lower().startswith("authorization:")), "")
         seen.append(auth)
         status = 200 if auth.startswith("Bearer ") and not force_refusal else 401
-        writer.write(f"HTTP/1.1 {status} Result\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".encode())
+        writer.write(f"HTTP/1.1 {status} Result\r\nContent-Length: {len(reply_body)}\r\n".encode()
+                     + reply_headers + b"Connection: close\r\n\r\n" + reply_body)
         await writer.drain()
         writer.close()
 
@@ -1948,6 +1953,34 @@ async def scenario_guest_routes(gw, tok, route):
             check(r.status_code == 200 and seen[-1].startswith("Bearer ") and not r.headers.get("Set-Cookie"),
                   "an anonymous request receives service authorization at the module")
             service_auth = seen[-1]
+
+            if response_fixture:
+                check(service_auth == "Bearer " + fixture_marker.decode(),
+                      "the isolated gateway uses the synthetic response fixture")
+                results = {}
+                for field, reply_body, reply_headers in (
+                    ("body", fixture_marker, b""),
+                    ("header", b"", b"X-Test-Value: " + fixture_marker + b"\r\n"),
+                    ("cookie", b"", b"sEt-CoOkIe: test=" + fixture_marker + b"\r\n"),
+                    ("content coding", gzip.compress(b"ordinary response"), b"Content-Encoding: gzip\r\n"),
+                ):
+                    r = await get(route)
+                    results[field] = (
+                        r.status_code == 502
+                        and r.headers.get("Content-Type", "").startswith("application/problem+json")
+                        and bool(r.headers.get("X-Request-Id"))
+                        and fixture_marker not in r.content
+                        and all(fixture_marker.decode() not in name + value for name, value in r.headers.items())
+                    )
+                check(all(results.values()), f"invalid guest module responses are refused ({results})")
+
+            reply_body = b"accepted"
+            reply_headers = b"sEt-CoOkIe: test=ordinary\r\nX-Test-Value: retained\r\n"
+            r = await get(route)
+            check(r.status_code == 200 and r.content == reply_body
+                  and r.headers.get("X-Test-Value") == "retained" and "Set-Cookie" not in r.headers,
+                  "a guest response keeps its ordinary content and drops module cookies")
+            reply_body = reply_headers = b""
 
             leaf = route.rsplit("/", 1)[1]
             for path in [route + "x", route + "/x", prefix + "/" + leaf.upper()]:
@@ -2001,6 +2034,8 @@ async def main():
     ap.add_argument("--pg-container", help="docker container of the database (scenario 15 pauses it for a few seconds)")
     ap.add_argument("--v1-route", help="a path of the gateway's v1_routes (scenario 20)")
     ap.add_argument("--guest-route", help="a module path in guest_routes (scenario 21)")
+    ap.add_argument("--guest-response-fixture", action="store_true",
+                    help="check response validation with a synthetic service token on an isolated gateway")
     args = ap.parse_args()
     if args.pg and args.pg_password_file:
         args.pg += " password=" + open(args.pg_password_file).read().strip()
@@ -2029,7 +2064,7 @@ async def main():
                  lambda gw, tok: scenario_register_race(gw, tok, args.peer, args.pg, args.pg_container),
                  lambda gw, tok: scenario_takeover_uncommitted(gw, tok, args.peer, args.pg),
                  lambda gw, tok: scenario_v1_route(gw, tok, args.v1_route),
-                 lambda gw, tok: scenario_guest_routes(gw, tok, args.guest_route)]
+                 lambda gw, tok: scenario_guest_routes(gw, tok, args.guest_route, args.guest_response_fixture)]
     only = {int(x) for x in args.only.split(",")} if args.only else None
     try:
         for i, sc in enumerate(scenarios, 1):
