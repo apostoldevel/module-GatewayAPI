@@ -4,6 +4,7 @@
 
 #include "apostol/application.hpp"
 #include "apostol/base64.hpp"
+#include "apostol/db_platform.hpp"
 #include "apostol/event_loop.hpp"
 #include "apostol/http.hpp"
 #include "apostol/http_utils.hpp"
@@ -13,6 +14,7 @@
 #include "apostol/pg_utils.hpp"
 
 #include <arpa/inet.h>
+#include <strings.h>
 #include <sys/epoll.h>
 #include <unistd.h>
 
@@ -142,25 +144,25 @@ GatewayAPI::GatewayAPI(Application& app)
         offline_after_      = cfg->value("offline_after", offline_after_);
         audience_           = cfg->value("audience", audience_);
 
-        // Exact paths under /api/v2 that run as their API v1 twin
-        // (README § API v1 routes). Empty by default: then nothing changes.
-        if (cfg->contains("v1_routes")) {
-            const auto& routes = (*cfg)["v1_routes"];
-            if (routes.is_array()) {
-                for (const auto& item : routes) {
-                    if (!item.is_string() || !valid_prefix(item.get<std::string>())) {
-                        log_.warn("GatewayAPI: v1_routes entry {} ignored (^/api/v2/[a-z0-9_/-]+$, no trailing '/')",
-                                  item.dump());
-                        continue;
-                    }
-                    auto path = item.get<std::string>();
-                    if (std::find(v1_routes_.begin(), v1_routes_.end(), path) == v1_routes_.end())
-                        v1_routes_.push_back(std::move(path));
-                }
-            } else {
-                log_.warn("GatewayAPI: v1_routes ignored (an array of paths, got {})", routes.type_name());
+        const auto read_routes = [&](const char* key, std::vector<std::string>& paths) {
+            const auto routes = cfg->find(key);
+            if (routes == cfg->end()) return;
+            if (!routes->is_array()) {
+                log_.warn("GatewayAPI: {} ignored (an array of paths, got {})", key, routes->type_name());
+                return;
             }
-        }
+            for (const auto& item : *routes) {
+                if (!item.is_string() || !valid_prefix(item.get_ref<const std::string&>())) {
+                    log_.warn("GatewayAPI: invalid path in {} ignored", key);
+                    continue;
+                }
+                const auto& path = item.get_ref<const std::string&>();
+                if (std::find(paths.begin(), paths.end(), path) == paths.end())
+                    paths.push_back(path);
+            }
+        };
+        read_routes("v1_routes", v1_routes_);
+        read_routes("guest_routes", guest_routes_);
 
         // An array, or one string "a.b.c.d/n, e.f.g.h/m" — the form a value
         // taken from the environment ("${GATEWAY_ALLOWED_CIDR}") arrives in:
@@ -435,7 +437,7 @@ std::string GatewayAPI::check_gateway_token(const HttpRequest& req) const
 void GatewayAPI::reply_problem(HttpResponse& resp, int status, std::string_view slug,
                                std::string_view title, std::string_view detail,
                                std::string_view instance_path, std::string_view request_id,
-                               bool no_credentials) const
+                               bool no_credentials)
 {
     const std::string rid = request_id.empty() ? new_uuid() : std::string(request_id);
 
@@ -1241,10 +1243,68 @@ void GatewayAPI::reply_refused(HttpResponse& resp, const Refusal& refusal)
     reply_problem(resp, status, slug, title, refusal.message, refusal.path);
 }
 
+bool GatewayAPI::is_guest_request(const HttpRequest& req) const
+{
+    if (std::find(guest_routes_.begin(), guest_routes_.end(), req.path) == guest_routes_.end())
+        return false;
+
+    unsigned cookie_headers = 0;
+    for (const auto& [name, value] : req.headers) {
+        if (::strcasecmp(name.c_str(), "Authorization") == 0 ||
+            ::strcasecmp(name.c_str(), "Session") == 0 ||
+            ::strcasecmp(name.c_str(), "Secret") == 0)
+            return false;
+        // HttpRequest parses the first Cookie field. Multiple fields are
+        // ambiguous here and must not qualify for service authentication.
+        if (::strcasecmp(name.c_str(), "Cookie") == 0 && ++cookie_headers > 1)
+            return false;
+    }
+    return std::none_of(req.cookies.begin(), req.cookies.end(), [](const auto& cookie) {
+        const auto& name = cookie.first;
+        return name == "__Secure-AT" || name == "__Secure-RT" ||
+               name == "__Secure-SAT" || name == "__Secure-SRT" || name == "__Host-SID";
+    });
+}
+
+void GatewayAPI::guest_unavailable(HttpResponse& resp, std::string_view path, std::string_view request_id)
+{
+    resp.clear();
+    reply_problem(resp, 503, "guest-session-unavailable", "Service Unavailable",
+                  "the guest service session is not available", path, request_id);
+    resp.set_header("Retry-After", "1");
+}
+
 void GatewayAPI::execute(const HttpRequest& req, std::shared_ptr<HttpConnection> conn,
-                         const ExecContext& ctx, std::string_view method,
+                         const ExecContext& incoming, std::string_view method,
                          const std::string& payload, const ResultShaping& shaping)
 {
+    ExecContext ctx = incoming;
+    if (ctx.auth_type == AuthType::none && is_guest_request(req)) {
+        if (!guest_token_->valid()) {
+            HttpResponse r;
+            guest_unavailable(r, req.path, {});
+            conn->send_response(r);
+            return;
+        }
+        ctx.auth_type = AuthType::bearer;
+        ctx.auth.schema = Authorization::Schema::bearer;
+        ctx.auth.token = guest_token_->token();
+        ctx.finish = [weak = std::weak_ptr<ServiceToken>(guest_token_), db = &db_, log = &log_,
+                      token = ctx.auth.token, path = req.path](HttpResponse& r, std::string_view) {
+            if (r.status_code() != 401) return;
+            if (auto current = weak.lock(); current && current->token() == token) {
+                db_platform::close_session(*db, token, log, "GatewayAPI");
+                current->invalidate();
+            }
+            const auto& headers = r.headers();
+            const auto id = std::find_if(headers.begin(), headers.end(), [](const auto& header) {
+                return header.first == "X-Request-Id";
+            });
+            const std::string request_id = id == headers.end() ? std::string{} : id->second;
+            guest_unavailable(r, path, request_id);
+        };
+    }
+
     if (std::find(v1_routes_.begin(), v1_routes_.end(), req.path) != v1_routes_.end()) {
         execute_v1(req, std::move(conn), ctx, method, payload, shaping);
         return;
@@ -1286,9 +1346,7 @@ void GatewayAPI::execute_v1(const HttpRequest& req, std::shared_ptr<HttpConnecti
 {
     const std::string request_id = new_uuid();
 
-    // A token is required, as on every /api/v2 path. The base step would take
-    // a call without one to the unauthorised or the guest statement — the
-    // guest one on the module's own service session; neither is offered here.
+    // The base step must always receive an authenticated context.
     if (ctx.auth_type == AuthType::none) {
         HttpResponse r;
         reply_problem(r, 401, "token-invalid", "Unauthorized", "a token is required", req.path, request_id,
@@ -1303,8 +1361,9 @@ void GatewayAPI::execute_v1(const HttpRequest& req, std::shared_ptr<HttpConnecti
     v1.path.replace(0, 7, "/api/v1");
 
     ExecContext c = ctx;
-    c.finish = [instance_path = req.path, request_id](HttpResponse& r, std::string_view source) {
+    c.finish = [instance_path = req.path, request_id, finish = ctx.finish](HttpResponse& r, std::string_view source) {
         v1_finish(r, source, instance_path, request_id);
+        if (finish) finish(r, source);
     };
     AppServer::execute(v1, std::move(conn), c, method, payload, shaping);
 }
@@ -1423,6 +1482,7 @@ void GatewayAPI::forward_to(Instance& inst, HttpRequest up, std::shared_ptr<Http
             HttpResponse r = from_module;
             shape_downstream(r, request_id);
             apply_refresh_cookies(r, ctx);
+            if (ctx.finish) ctx.finish(r, {});
             conn->send_response(r);
         },
         [this, conn, ctx, request_id, settle, up_ptr, module, instance, address, path, attempt](const HttpProxy::ForwardFailure& f) {
@@ -1659,8 +1719,32 @@ json GatewayAPI::table_json() const
     return out;
 }
 
+void GatewayAPI::refresh_guest_token()
+{
+    const auto* service = providers_.find_default("service");
+    if (!service) {
+        if (guest_token_->needs_refresh()) {
+            log_.error("GatewayAPI: no service client configured for guest routes");
+            guest_token_->failed();
+        }
+        return;
+    }
+
+    std::string scope;
+    for (const auto& entry : service->scopes) {
+        if (!scope.empty()) scope += ' ';
+        scope += entry;
+    }
+    db_platform::refresh_service_token(db_, *guest_token_, log_, "GatewayAPI",
+                                       service->client_id, service->client_secret, scope,
+                                       "GatewayAPI/2.0", "127.0.0.1");
+}
+
 void GatewayAPI::on_stop()
 {
+    db_platform::close_session(db_, guest_token_->token(), &log_, "GatewayAPI");
+    guest_token_->invalidate();
+
     // ModuleManager::on_stop() runs right after loop.run() returns, with the
     // loop object still alive (application.cpp, *_run). ~HttpProxy itself
     // does not touch the loop (weak tokens), but a forward still in flight
@@ -1680,6 +1764,9 @@ void GatewayAPI::on_stop()
 
 void GatewayAPI::heartbeat(clock_t_::time_point now)
 {
+    if (!guest_routes_.empty())
+        refresh_guest_token();
+
     // Called once a second by the application's module timer; no throttle of
     // our own — a `now + 1s` gate skipped every other tick when the timer
     // fired a millisecond early, and the stub measured transitions a second late.

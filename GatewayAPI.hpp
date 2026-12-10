@@ -30,6 +30,7 @@
 
 #include "apostol/http_proxy.hpp"
 #include "apostol/pg.hpp"
+#include "apostol/service_token.hpp"
 #include "apostol/websocket.hpp"
 
 #include <chrono>
@@ -223,10 +224,10 @@ private:
     /// has one already: the one the module saw). Every 401 also gets the
     /// challenge and a catalogue code (see the body); @p no_credentials marks a
     /// request that carried no Bearer at all.
-    void reply_problem(HttpResponse& resp, int status, std::string_view slug,
+    static void reply_problem(HttpResponse& resp, int status, std::string_view slug,
                        std::string_view title, std::string_view detail,
                        std::string_view instance_path, std::string_view request_id = {},
-                       bool no_credentials = false) const;
+                       bool no_credentials = false);
 
     /// WWW-Authenticate for a 401 the gateway produces itself (RFC 6750 §3):
     /// a bare `Bearer` when the request carried no credentials (§3.1),
@@ -444,6 +445,12 @@ private:
 
     // module.GatewayAPI (README § Configuration)
     std::string control_path_{"/gateway"};
+    bool is_guest_request(const HttpRequest& req) const;
+    void refresh_guest_token();
+    static void guest_unavailable(HttpResponse& resp, std::string_view path, std::string_view request_id);
+
+    std::vector<std::string> guest_routes_;
+    std::shared_ptr<ServiceToken> guest_token_ = std::make_shared<ServiceToken>();
     std::vector<std::string> v1_routes_;   // exact /api/v2/… paths served as API v1 (README § API v1 routes)
     int         heartbeat_interval_{5};
     int         suspect_after_{2};

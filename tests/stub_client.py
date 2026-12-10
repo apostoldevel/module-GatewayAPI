@@ -1903,6 +1903,91 @@ async def scenario_v1_route(gw, tok, route):
                   and p.get("detail") == err.get("message"), f"the twin's identifier kept: {err.get('error')}")
 
 
+async def scenario_guest_routes(gw, tok, route):
+    from http.client import HTTPConnection
+
+    print("21. guest route authorization")
+    if not route:
+        print("  skipped: no --guest-route")
+        return
+
+    # Keep the received authorization in memory for assertions. Never echo it.
+    seen = []
+    force_refusal = False
+
+    async def respond(reader, writer):
+        head = (await reader.readuntil(b"\r\n\r\n")).decode()
+        auth = next((line.split(":", 1)[1].strip() for line in head.splitlines()[1:]
+                     if line.lower().startswith("authorization:")), "")
+        seen.append(auth)
+        status = 200 if auth.startswith("Bearer ") and not force_refusal else 401
+        writer.write(f"HTTP/1.1 {status} Result\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".encode())
+        await writer.drain()
+        writer.close()
+
+    async def get(path, headers=None):
+        return await asyncio.to_thread(requests.get, f"{gw}{path}", headers=headers, timeout=5)
+
+    async def guest_response():
+        for _ in range(30):
+            response = await get(route)
+            if response.status_code != 503:
+                return response
+            await asyncio.sleep(0.2)
+        return response
+
+    server = await asyncio.start_server(respond, "127.0.0.1", 0)
+    async with server:
+        port = server.sockets[0].getsockname()[1]
+        async with await connect(gw, tok, "guestprobe", "g1") as ws:
+            prefix = route.rsplit("/", 1)[0]
+            r = await register(ws, "guestprobe", "g1", address=f"127.0.0.1:{port}", prefixes=[prefix])
+            check(r["t"] == 3, "guest test module registered")
+
+            r = await guest_response()
+            check(r.status_code == 200 and seen[-1].startswith("Bearer ") and not r.headers.get("Set-Cookie"),
+                  "an anonymous request receives service authorization at the module")
+            service_auth = seen[-1]
+
+            leaf = route.rsplit("/", 1)[1]
+            for path in [route + "x", route + "/x", prefix + "/" + leaf.upper()]:
+                r = await get(path)
+                check(r.status_code == 401 and not seen[-1], "another path receives no service authorization")
+
+            def encoded_status():
+                connection = HTTPConnection(gw.removeprefix("http://"), timeout=5)
+                try:
+                    connection.request("GET", f"{prefix}/%{ord(leaf[0]):02X}{leaf[1:]}")
+                    return connection.getresponse().status
+                finally:
+                    connection.close()
+
+            status = await asyncio.to_thread(encoded_status)
+            check(status == 401 and not seen[-1], "an encoded path receives no service authorization")
+
+            r = await get(route, {"Authorization": "Unknown credential"})
+            check(r.status_code == 401 and seen[-1] != service_auth,
+                  "a request with an unrecognized scheme receives no service authorization")
+
+            before = len(seen)
+            r = await get(route, {"Cookie": f"__Secure-AT={expired_token(gw, tok, SECRET)}"})
+            check(r.status_code == 401 and len(seen) == before,
+                  "an expired authentication cookie is refused before forwarding")
+
+            r = await get(route, {"Authorization": f"Bearer {tok}"})
+            check(r.status_code == 200 and seen[-1] == f"Bearer {tok}",
+                  "a valid caller token reaches the module unchanged")
+
+            force_refusal = True
+            r = await get(route)
+            check(r.status_code == 503 and r.headers.get("Retry-After") == "1",
+                  "a refused service session produces a retryable response")
+            force_refusal = False
+            r = await guest_response()
+            check(r.status_code == 200 and seen[-1] != service_auth,
+                  "the next guest request obtains a renewed service session")
+
+
 async def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--gateway", default="http://127.0.0.1:4988")
@@ -1915,6 +2000,7 @@ async def main():
     ap.add_argument("--peer-master-pid", type=int, help="pid of the peer's master process (scenario 12 sends it SIGHUP)")
     ap.add_argument("--pg-container", help="docker container of the database (scenario 15 pauses it for a few seconds)")
     ap.add_argument("--v1-route", help="a path of the gateway's v1_routes (scenario 20)")
+    ap.add_argument("--guest-route", help="a module path in guest_routes (scenario 21)")
     args = ap.parse_args()
     if args.pg and args.pg_password_file:
         args.pg += " password=" + open(args.pg_password_file).read().strip()
@@ -1942,7 +2028,8 @@ async def main():
                  lambda gw, tok: scenario_register_before_load(gw, tok, args.peer, args.peer_master_pid),
                  lambda gw, tok: scenario_register_race(gw, tok, args.peer, args.pg, args.pg_container),
                  lambda gw, tok: scenario_takeover_uncommitted(gw, tok, args.peer, args.pg),
-                 lambda gw, tok: scenario_v1_route(gw, tok, args.v1_route)]
+                 lambda gw, tok: scenario_v1_route(gw, tok, args.v1_route),
+                 lambda gw, tok: scenario_guest_routes(gw, tok, args.guest_route)]
     only = {int(x) for x in args.only.split(",")} if args.only else None
     try:
         for i, sc in enumerate(scenarios, 1):
