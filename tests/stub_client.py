@@ -56,7 +56,7 @@ routes): a /register whose prefix equals the path, or holds it, is refused 409; 
 token the path answers 401 problem+json with the bare challenge; with one, the answer and its status are those of the
 `/api/v1` twin — a refusal as problem+json with the twin's `ERR-…` identifier. With the path left out of `v1_routes`
 it turns red.
-Scenario 21 (`--origin`, an origin the gateway allows) checks CORS (README § CORS): the preflight allows `If-Match` and
+Scenario 22 (`--origin`, an origin the gateway allows) checks CORS (README § CORS): the preflight allows `If-Match` and
 `Idempotency-Key`, the module's answer exposes `ETag` and `Idempotency-Replayed`, a module's own list is added to and a
 policy of its own kept; an origin that is not allowed gets no `Access-Control-*` header at all.
 
