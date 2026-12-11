@@ -56,6 +56,9 @@ routes): a /register whose prefix equals the path, or holds it, is refused 409; 
 token the path answers 401 problem+json with the bare challenge; with one, the answer and its status are those of the
 `/api/v1` twin — a refusal as problem+json with the twin's `ERR-…` identifier. With the path left out of `v1_routes`
 it turns red.
+Scenario 21 (`--origin`, an origin the gateway allows) checks CORS (README § CORS): the preflight allows `If-Match` and
+`Idempotency-Key`, the module's answer exposes `ETag` and `Idempotency-Replayed`, a module's own list is added to and a
+policy of its own kept; an origin that is not allowed gets no `Access-Control-*` header at all.
 
 Gateway configuration for a run: `heartbeat_interval` 2 (scenario 4 waits for suspect/offline by
 the clock), `allowed_cidr` with 127.0.0.0/8, `response_timeout_ms` 2000 (scenario 9 waits for a
@@ -516,10 +519,15 @@ class Echo:
         if "/status/" in path:
             status = int(path.rsplit("/", 1)[1])
             reason = "Whatever"
+        extra = ""
+        if path.endswith("/own-list"):
+            extra = "Access-Control-Expose-Headers: X-Total\r\n"
+        elif path.endswith("/own-policy"):
+            extra = "Access-Control-Allow-Origin: *\r\n"
         payload = json.dumps(rec).encode()
         resp = (f"HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\n"
                 f"Content-Length: {len(payload)}\r\nX-Request-Id: module-made-this-up\r\n"
-                f"Set-Cookie: module=1; Path=/\r\nConnection: close\r\n\r\n").encode() + payload
+                f"Set-Cookie: module=1; Path=/\r\nETag: W/\"1\"\r\n{extra}Connection: close\r\n\r\n").encode() + payload
         writer.write(resp)
         await writer.drain()
         writer.close()
@@ -2021,6 +2029,67 @@ async def scenario_guest_routes(gw, tok, route, response_fixture):
                   "the next guest request obtains a renewed service session")
 
 
+def aca(r):
+    return {k: v for k, v in r.headers.items() if k.lower().startswith("access-control-")}
+
+
+def listed(r, name):
+    return [x.strip().lower() for x in r.headers.get(name, "").split(",") if x.strip()]
+
+
+async def scenario_cors(gw, tok, origin):
+    print("22. CORS (README § CORS): preflight, exposed headers, another origin")
+    if not origin:
+        print("  skipped: no --origin")
+        return
+    other = "https://other.example.test"
+    url = f"{gw}/api/v2/corsecho/1"
+
+    async def send(method, path=url, **headers):
+        return await asyncio.to_thread(requests.request, method, path, headers=headers, timeout=5)
+
+    preflight = {"Access-Control-Request-Method": "PATCH", "Access-Control-Request-Headers": "if-match,idempotency-key"}
+    r = await send("OPTIONS", Origin=origin, **preflight)
+    allow = listed(r, "Access-Control-Allow-Headers")
+    check(r.status_code == 204 and r.headers.get("Access-Control-Allow-Origin") == origin
+          and "patch" in listed(r, "Access-Control-Allow-Methods"), f"preflight → 204 for the origin, PATCH allowed ({r.status_code})")
+    check({"if-match", "idempotency-key"} <= set(allow), f"preflight allows If-Match, Idempotency-Key ({allow})")
+    check({"content-type", "x-requested-with", "authorization", "session", "secret"} <= set(allow), "the inherited list is kept")
+    r = await send("OPTIONS", Origin=other, **preflight)
+    check(not aca(r), f"preflight of another origin → no Access-Control-* ({aca(r)})")
+
+    echo = Echo(18100)
+    await echo.start()
+    try:
+        ws = await connect(gw, tok, "corsecho", "c1")
+        check((await register(ws, "corsecho", "c1", address="127.0.0.1:18100"))["t"] == 3, "corsecho/c1 registered")
+        auth = {"Authorization": f"Bearer {tok}"}
+        write = {**auth, "If-Match": 'W/"1"', "Idempotency-Key": "k-1"}
+
+        r = await send("PATCH", Origin=origin, **write)
+        check(r.status_code == 200 and hdr(r.json(), "If-Match") == ['W/"1"'] and hdr(r.json(), "Idempotency-Key") == ["k-1"],
+              f"PATCH → {r.status_code}, the module got both headers")
+        check(r.headers.get("ETag") == 'W/"1"' and r.headers.get("Access-Control-Allow-Origin") == origin
+              and sorted(listed(r, "Access-Control-Expose-Headers")) == ["etag", "idempotency-replayed"],
+              f"answer: ETag is there and exposed to the origin ({aca(r)})")
+        r = await send("PATCH", Origin=other, **write)
+        check(r.status_code == 200 and not aca(r), f"another origin → no Access-Control-* ({aca(r)})")
+        r = await send("PATCH", **write)
+        check(r.status_code == 200 and not aca(r), f"no Origin → no Access-Control-* ({aca(r)})")
+
+        r = await send("GET", url + "/own-list", Origin=origin, **auth)
+        check(r.headers.get("Access-Control-Allow-Origin") == origin
+              and sorted(listed(r, "Access-Control-Expose-Headers")) == ["etag", "idempotency-replayed", "x-total"],
+              f"a module's own list is added to, the origin stays ({aca(r)})")
+        r = await send("GET", url + "/own-policy", Origin=origin, **auth)
+        check(aca(r) == {"Access-Control-Allow-Origin": "*"}, f"a module's own policy is kept whole ({aca(r)})")
+
+        await ws.send(call("/unregister", {}))
+        await rx(ws)
+    finally:
+        await echo.stop()
+
+
 async def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--gateway", default="http://127.0.0.1:4988")
@@ -2036,6 +2105,7 @@ async def main():
     ap.add_argument("--guest-route", help="a module path in guest_routes (scenario 21)")
     ap.add_argument("--guest-response-fixture", action="store_true",
                     help="check response validation with a synthetic service token on an isolated gateway")
+    ap.add_argument("--origin", help="an origin the gateway allows (scenario 22)")
     args = ap.parse_args()
     if args.pg and args.pg_password_file:
         args.pg += " password=" + open(args.pg_password_file).read().strip()
@@ -2064,7 +2134,8 @@ async def main():
                  lambda gw, tok: scenario_register_race(gw, tok, args.peer, args.pg, args.pg_container),
                  lambda gw, tok: scenario_takeover_uncommitted(gw, tok, args.peer, args.pg),
                  lambda gw, tok: scenario_v1_route(gw, tok, args.v1_route),
-                 lambda gw, tok: scenario_guest_routes(gw, tok, args.guest_route, args.guest_response_fixture)]
+                 lambda gw, tok: scenario_guest_routes(gw, tok, args.guest_route, args.guest_response_fixture),
+                 lambda gw, tok: scenario_cors(gw, tok, args.origin)]
     only = {int(x) for x in args.only.split(",")} if args.only else None
     try:
         for i, sc in enumerate(scenarios, 1):

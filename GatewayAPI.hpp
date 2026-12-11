@@ -352,6 +352,9 @@ private:
     /// the module dropped (cookies are set by refresh only), X-Request-Id
     /// forced to ours.
     static void shape_downstream(HttpResponse& r, std::string_view request_id);
+    /// The answer headers a script of an allowed @p origin may read (README
+    /// § CORS); nothing for another origin, or when the module sets CORS itself.
+    void expose_headers(HttpResponse& r, std::string_view origin) const;
     void set_state(Instance& inst, std::string_view to, std::string_view reason);
     nlohmann::json table_json() const;
 

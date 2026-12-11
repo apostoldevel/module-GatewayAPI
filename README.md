@@ -213,6 +213,12 @@ Upstream, on the copy that reaches the module:
 
 Downstream, on the module's answer before it reaches the client: status and body as the module sent them; hop-by-hop headers and **`Set-Cookie` of the module removed** (cookies are set by the refresh only); `X-Request-Id` forced to the gateway's; the refresh's `Set-Cookie`, if there was one, added. The module should return `X-Request-Id` with the same value and should not use `Transfer-Encoding: chunked` (`HttpProxy` buffers the whole answer).
 
+### CORS
+
+The preflight and the `Access-Control-*` headers are the base module's: the origins are the `javascript_origins` of the OAuth2 clients, and a request of any other origin gets none of the headers. On top of the inherited list the gateway allows the request headers **`If-Match`** and **`Idempotency-Key`**; on an answer of a module it exposes **`ETag`** and **`Idempotency-Replayed`** to the page.
+
+A module need not set CORS headers. An `Access-Control-Expose-Headers` of its own is added to the gateway's, as a second line of the same list. An answer with its own `Access-Control-Allow-Origin` keeps its policy whole: the gateway adds nothing to it.
+
 ### API v1 routes
 
 `v1_routes` lists exact paths under `/api/v2` that the gateway does not send to a module: each runs as its API v1 twin — the same path with `/api/v2` replaced by `/api/v1` — through the inherited `AppServer` step, the same `daemon.*fetch` statement as the twin, no proxy. A client with one base path reaches these operations under it. Empty by default: then the gateway behaves as without the key.
@@ -419,6 +425,9 @@ python3 tests/stub_client.py … --peer http://127.0.0.1:4978 \
 To exercise guest authorization, configure `guest_routes` with a module path
 such as `/api/v2/guestprobe/check` and pass `--only 21 --guest-route /api/v2/guestprobe/check`.
 The stub checks exact path matching, credential handling and service session renewal.
+
+To exercise CORS, pass `--only 22 --origin <origin>` with an origin the gateway allows
+(one of the `javascript_origins` of its OAuth2 clients); without `--origin` scenario 22 is skipped.
 
 The stub expects `heartbeat_interval` 2, `reload_interval` 5, `response_timeout_ms` 2000 and `127.0.0.0/8` in `allowed_cidr` of the gateways it runs against (see its header). Scenarios: registration and its refusals, handshake refusals, the clock (`suspect` / `offline`), commands, replacement, frames, routing, the data plane with an echo module, the mirror with a second worker, a fresh worker after `SIGHUP`, a lost `LISTEN`, a prefix handoff seen only by a re-read, commands relayed through the second worker — forged, replayed and late ones included (`--pg-container` pauses the database's container for the late one). Number 11 — two workers under one pid — needs the two gateways in PID namespaces of their own (a container each, the network shared) and is skipped otherwise: with different node names an instance stays `ready` over three re-reads with no `no socket on worker`; with one node name, or on a gateway that tells workers apart by pid alone, the other worker closes the live row every re-read. Number 16 — the negative control for `PgRetry::if_lost` — cuts the pool's connections off with a statement in the server's hands (`pg_terminate_backend`; `--pg-container` stops the backends so the command is caught in flight): a relayed `pg_notify` must be sent again (the module answers, 200, not 503), and a fresh worker whose first re-reads are cut off must keep answering 503 `routes-loading`, never 404; on a gateway whose pool does not repeat them, both are red.
 

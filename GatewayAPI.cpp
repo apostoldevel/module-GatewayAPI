@@ -120,6 +120,9 @@ GatewayAPI::GatewayAPI(Application& app)
     , self_(app.node_process_id())
 {
     add_allowed_header("Authorization");
+    // README § CORS: the request headers of a conditional write and of a retried one.
+    add_allowed_header("If-Match");
+    add_allowed_header("Idempotency-Key");
 
     // The identity goes into a request header (X-Gateway-Worker), the log and
     // JSON answers: a NODE_NAME with a control byte, a space or a non-ASCII
@@ -1478,7 +1481,7 @@ void GatewayAPI::forward_to(Instance& inst, HttpRequest up, std::shared_ptr<Http
     };
 
     upstream.proxy->forward(*up_ptr,
-        [conn, ctx, service_guest, path, request_id, settle](const HttpResponse& from_module) {
+        [this, conn, ctx, service_guest, path, request_id, settle, origin = up_ptr->header("Origin")](const HttpResponse& from_module) {
             if (auto* i = settle()) i->conn_errors = 0;   // a successful answer resets the passive counter
             // The guest session handler replaces a 401 and retires the session.
             // Other guest answers must pass validation before shaping.
@@ -1497,6 +1500,7 @@ void GatewayAPI::forward_to(Instance& inst, HttpRequest up, std::shared_ptr<Http
                         r.del_header(name);
             }
             shape_downstream(r, request_id);
+            expose_headers(r, origin);
             apply_refresh_cookies(r, ctx);
             if (ctx.finish) ctx.finish(r, {});
             conn->send_response(r);
@@ -1715,6 +1719,17 @@ void GatewayAPI::shape_downstream(HttpResponse& r, std::string_view request_id)
     r.del_header("Set-Cookie");
     r.del_header("set-cookie");
     r.set_header("X-Request-Id", std::string(request_id));
+}
+
+void GatewayAPI::expose_headers(HttpResponse& r, std::string_view origin) const
+{
+    if (origin.empty() || !is_origin_allowed(origin)) return;
+    if (r.has_header("Access-Control-Allow-Origin")) return;   // a CORS policy of the module's own, kept whole
+    // On the answer itself and not with set_carried_header(): the carried CORS
+    // headers give way, all of them, to an answer that has any one of them, so a
+    // module's own Access-Control-Expose-Headers would cost it the origin. As a
+    // line next to the module's it adds up: the field is a list.
+    r.add_header("Access-Control-Expose-Headers", "ETag, Idempotency-Replayed");
 }
 
 json GatewayAPI::table_json() const
