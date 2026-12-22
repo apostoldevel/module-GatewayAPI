@@ -59,6 +59,14 @@ it turns red.
 Scenario 22 (`--origin`, an origin the gateway allows) checks CORS (README § CORS): the preflight allows `If-Match` and
 `Idempotency-Key`, the module's answer exposes `ETag` and `Idempotency-Replayed`, a module's own list is added to and a
 policy of its own kept; an origin that is not allowed gets no `Access-Control-*` header at all.
+Scenario 23 (`--peer`, `--peer-master-pid`) sends SIGHUP to the peer's master while a module holds its socket there and
+reconnects a second after losing it: the instance is served through this gateway without a gap, and the peer's fresh
+worker answers 200 or 503 `routes-loading`, never `no-instance` or 404. On a gateway that takes its rows off when the
+worker is only replaced both turn red.
+Scenario 24 (`--peer`, `--pg`, `--peer-master-pid`) stops the peer with SIGTERM and does not start it again, so it is the
+last one: the instance whose socket the peer held is `offline` on this gateway at once, journaled `gateway stopped`, and a
+row that names another worker by then keeps its state. On a gateway that leaves its rows behind the first turns red: they
+stay `ready` until the sweep, `(offline_after + 1) * heartbeat_interval` after the last `seen`.
 
 Gateway configuration for a run: `heartbeat_interval` 2 (scenario 4 waits for suspect/offline by
 the clock), `allowed_cidr` with 127.0.0.0/8, `response_timeout_ms` 2000 (scenario 9 waits for a
@@ -2090,6 +2098,118 @@ async def scenario_cors(gw, tok, origin):
         await echo.stop()
 
 
+async def scenario_replaced_worker(gw, tok, peer, peer_master):
+    print("23. the peer's worker is replaced (SIGHUP) under a module's socket: the instance is served on, through both gateways")
+    if not peer or not peer_master:
+        print("  [skip] needs --peer and --peer-master-pid")
+        return
+    import signal
+    hdrs = {"Authorization": f"Bearer {tok}"}
+    echo = Echo(18123)
+    await echo.start()
+    seen = {gw: collections.Counter(), peer: collections.Counter()}
+    registered = 0
+    done = False
+
+    async def module():
+        nonlocal registered
+        while not done:
+            try:
+                ws = await connect(peer, tok, "hup", "h1")
+                r = await register(ws, "hup", "h1", address="127.0.0.1:18123", prefixes=["/api/v2/hup"])
+                registered += r["t"] == 3
+                while not done:
+                    await asyncio.sleep(HB / 2 + 0.1)
+                    await ws.send(call("/heartbeat", {"in_flight": 0}))
+                    await rx(ws)
+                await ws.send(call("/unregister", {"reason": "done"}))
+                await close_code(ws)
+            except (OSError, websockets.WebSocketException, asyncio.TimeoutError):
+                await asyncio.sleep(1)   # the back-off of a module that lost its gateway
+
+    async def ask(base):
+        while not done:
+            try:
+                r = await asyncio.to_thread(requests.get, f"{base}/api/v2/hup/x", headers=hdrs, timeout=5)
+            except requests.RequestException:
+                seen[base]["dropped"] += 1   # a retiring worker closing an accepted connection
+                continue
+            slug = "" if r.status_code == 200 else " " + r.json().get("type", "").rsplit(":", 1)[-1]
+            seen[base][f"{r.status_code}{slug}"] += 1
+            await asyncio.sleep(0.02)
+
+    mod = asyncio.create_task(module())
+    asks = []
+    try:
+        deadline = time.time() + 5
+        while time.time() < deadline and listing(gw, tok).get(("hup", "h1"), {}).get("state") != "ready":
+            await asyncio.sleep(0.05)
+        check(listing(gw, tok).get(("hup", "h1"), {}).get("state") == "ready", "hup/h1, held by the peer, is ready here")
+        asks = [asyncio.create_task(ask(b)) for b in (gw, peer)]
+        for _ in range(2):
+            os.kill(peer_master, signal.SIGHUP)
+            await asyncio.sleep(5)
+    finally:
+        done = True
+        await asyncio.gather(mod, *asks, return_exceptions=True)
+        await echo.stop()
+    print(f"  here: {dict(seen[gw])}; the peer: {dict(seen[peer])}; registrations: {registered}")
+    check(registered >= 3, f"the module lost its socket and came back on every SIGHUP ({registered - 1}/2)")
+    check(set(seen[gw]) == {"200"}, "here: 200 throughout")
+    check(seen[peer]["200"] > 0 and set(seen[peer]) <= {"200", "503 routes-loading", "dropped"},
+          "the peer: 200, or 503 routes-loading before a fresh worker's first reload")
+
+
+async def scenario_stop(gw, tok, peer, pg_dsn, peer_master):
+    print("24. the peer stops (SIGTERM): its instances are offline here at once, a row another worker holds is not touched")
+    if not peer or not pg_dsn or not peer_master:
+        print("  [skip] needs --peer, --pg and --peer-master-pid")
+        return
+    import signal
+    import psycopg2
+    db = psycopg2.connect(pg_dsn)
+    db.autocommit = True
+
+    def q(sql, *args):
+        with db.cursor() as c:
+            c.execute(sql, args)
+            return c.fetchall() if c.description else None
+
+    names = ("s1", "s2")
+    q("DELETE FROM gateway.node WHERE module = 'stop'")
+    socks = {}
+    try:
+        for name in names:
+            socks[name] = await connect(peer, tok, "stop", name)
+            check((await register(socks[name], "stop", name))["t"] == 3, f"stop/{name} registered on the peer")
+        deadline = time.time() + 3
+        while time.time() < deadline and any(listing(gw, tok).get(("stop", n), {}).get("state") != "ready" for n in names):
+            await asyncio.sleep(0.05)
+        check(all(listing(gw, tok).get(("stop", n), {}).get("state") == "ready" for n in names), "both ready here via NOTIFY")
+        # The takeover the peer has not heard of: the state does not change, so the trigger says nothing.
+        q("UPDATE gateway.node SET node = 'elsewhere', worker = 1 WHERE module = 'stop' AND instance = 's2'")
+
+        started = time.time()
+        os.kill(peer_master, signal.SIGTERM)
+        limit = started + (4 + 1) * HB + 2 * RELOAD
+        while time.time() < limit and listing(gw, tok).get(("stop", "s1"), {}).get("state", "offline") != "offline":
+            await asyncio.sleep(0.02)
+        took = time.time() - started
+        print(f"  stop/s1 offline here {took:.2f} s after SIGTERM")
+        check(took < 2, "stop/s1 is offline here at once, not by the sweep")
+        reason = q("SELECT reason FROM gateway.log WHERE module = 'stop' AND instance = 's1' ORDER BY id DESC LIMIT 1")[0][0]
+        check(reason == "gateway stopped", f"journaled as a stop ({reason})")
+        for name in names:
+            await close_code(socks[name], timeout=8)
+        row = q("SELECT state, node, worker FROM gateway.node WHERE module = 'stop' AND instance = 's2'")[0]
+        check(row == ("ready", "elsewhere", 1), f"stop/s2, held by another worker, is untouched ({row})")
+    finally:
+        for ws in socks.values():
+            await ws.close()
+        q("DELETE FROM gateway.node WHERE module = 'stop'")
+        db.close()
+
+
 async def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--gateway", default="http://127.0.0.1:4988")
@@ -2099,7 +2219,7 @@ async def main():
     ap.add_argument("--peer", help="second gateway on the same database (scenario 10)")
     ap.add_argument("--pg", help="psycopg2 DSN for reading gateway.node/log (scenario 10)")
     ap.add_argument("--pg-password-file", help="password for --pg (otherwise PGPASSWORD)")
-    ap.add_argument("--peer-master-pid", type=int, help="pid of the peer's master process (scenario 12 sends it SIGHUP)")
+    ap.add_argument("--peer-master-pid", type=int, help="pid of the peer's master process (scenario 12 sends it SIGHUP, scenario 24 SIGTERM)")
     ap.add_argument("--pg-container", help="docker container of the database (scenario 15 pauses it for a few seconds)")
     ap.add_argument("--v1-route", help="a path of the gateway's v1_routes (scenario 20)")
     ap.add_argument("--guest-route", help="a module path in guest_routes (scenario 21)")
@@ -2135,7 +2255,9 @@ async def main():
                  lambda gw, tok: scenario_takeover_uncommitted(gw, tok, args.peer, args.pg),
                  lambda gw, tok: scenario_v1_route(gw, tok, args.v1_route),
                  lambda gw, tok: scenario_guest_routes(gw, tok, args.guest_route, args.guest_response_fixture),
-                 lambda gw, tok: scenario_cors(gw, tok, args.origin)]
+                 lambda gw, tok: scenario_cors(gw, tok, args.origin),
+                 lambda gw, tok: scenario_replaced_worker(gw, tok, args.peer, args.peer_master_pid),
+                 lambda gw, tok: scenario_stop(gw, tok, args.peer, args.pg, args.peer_master_pid)]
     only = {int(x) for x in args.only.split(",")} if args.only else None
     try:
         for i, sc in enumerate(scenarios, 1):

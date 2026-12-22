@@ -367,6 +367,11 @@ private:
     // leave the row offline until the next reload. One outstanding write at
     // a time keeps the order the worker saw.
 
+    /// This worker's rows → offline, one statement, from on_stop(): the other
+    /// workers hear of the stop at once instead of by the sweep. Best effort,
+    /// within the shutdown drain. Not called when the master replaces the worker.
+    void mirror_stop();
+
     /// Queue a mirror statement. @p on_result is called with the results of
     /// a successful run; a failure is logged (throttled) and dropped — the
     /// reload re-asserts what the database missed. @p kind non-empty
@@ -443,6 +448,7 @@ private:
 
     // ── State ──────────────────────────────────────────────────────────────
 
+    [[maybe_unused]] const Application& app_;   // terminating(), where libapostol has it
     EventLoop&            loop_;
     PgPool&               db_;            // worker pool (daemon) — the mirror lives in the project database
     bool                  enabled_{true};
@@ -519,7 +525,7 @@ private:
     static constexpr int k_register_wait_s = 10;
     static constexpr int k_reload_failures = 3;
     int           reload_failures_{0};    // answered reloads that failed before the table ever loaded
-    bool          stopping_{false};       // on_stop ran: a LISTEN confirmed during the drain queues nothing
+    bool          stopping_{false};       // on_stop ran: nothing is written to the mirror any more
     std::uint64_t mirror_seq_{0};   // mirror_exec calls so far — orders a snapshot against own writes
     std::chrono::system_clock::time_point mirror_sent_{};   // when the outstanding write was sent
 

@@ -113,6 +113,7 @@ std::string node_of(const nlohmann::json& o)
 
 GatewayAPI::GatewayAPI(Application& app)
     : AppServer(app)
+    , app_(app)
     , loop_(app.worker_loop())
     , db_(app.db_pool())
     , node_(app.node_id())
@@ -1798,6 +1799,13 @@ void GatewayAPI::on_stop()
     // forward gets no grace the way an AppServer query does.
     upstreams_.clear();
     relays_.clear();   // their connections are closing with the worker
+
+#ifdef APOSTOL_APP_TERMINATING
+    // Not when the master replaces this worker (SIGHUP): the module is alive and
+    // comes back within its back-off, and until then the other workers and the
+    // successor go on routing to it by the row.
+    if (app_.terminating()) mirror_stop();
+#endif
     stopping_ = true;
 }
 
@@ -2001,6 +2009,11 @@ void GatewayAPI::mirror_warn(std::string_view what, std::string_view error)
 void GatewayAPI::mirror_exec(std::string sql, std::string what, PgQuery::ResultHandler on_result, std::string kind,
                              std::function<void()> on_fail)
 {
+    // The loop runs once more after on_stop(), and a module's socket is still
+    // open: a /status or /register read then would turn the row mirror_stop()
+    // has closed back to ready, with nobody left to correct it.
+    if (stopping_) return;
+
     ++mirror_seq_;
     if (!kind.empty())
         std::erase_if(mirror_queue_, [&](const MirrorWrite& w) { return w.kind == kind; });
@@ -2127,6 +2140,41 @@ void GatewayAPI::mirror_state(const Instance& inst, std::string_view reason)
     // socket. Every caller either owns the row or has just read this
     // worker's (node, pid) from it. The pid alone would match the row of a
     // worker in another pod that happens to share it.
+}
+
+void GatewayAPI::mirror_stop()
+{
+    const bool holds = std::any_of(table_.begin(), table_.end(), [this](const auto& m) {
+        return std::any_of(m.second.begin(), m.second.end(),
+                           [this](const auto& i) { return owns(i.second) && i.second.state != "offline"; });
+    });
+    if (!holds) return;
+
+    // The work in flight was given its time before on_stop(). A write still
+    // outstanding means the database has not answered within it: another
+    // statement would only add its own wait to the stop, and the outstanding
+    // one could land after it. The other workers' sweep closes the rows.
+    if (mirror_busy_) {
+        log_.warn("GatewayAPI: stop: the database does not answer — own rows are left to the sweep");
+        return;
+    }
+
+    // Not through mirror_exec: the queue is empty, and one statement covers
+    // every row. By (node, worker) in the row, not by what memory holds: a
+    // takeover this worker has not heard of keeps its state.
+    try {
+        db_.execute(fmt::format(
+            "SELECT set_config('gateway.reason', 'gateway stopped', true);\n"
+            "UPDATE gateway.node SET state = 'offline', updated = now() WHERE node = {} AND worker = {} AND state <> 'offline';",
+            pq_quote_literal(node_), pid_),
+            [](std::vector<PgResult>) {},
+            [this](std::string_view error) {
+                log_.warn("GatewayAPI: stop: own rows are left to the sweep: {}", error);
+            },
+            true);
+    } catch (const std::exception& e) {
+        log_.warn("GatewayAPI: stop: own rows are left to the sweep: {}", e.what());
+    }
 }
 
 void GatewayAPI::mirror_seen(clock_t_::time_point now)
