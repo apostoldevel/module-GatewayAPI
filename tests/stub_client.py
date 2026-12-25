@@ -24,6 +24,8 @@ spawns new workers and retires the old ones, and every request through the peer 
 then is not yet a 404. Scenario 13 (`--pg`) kills the listening connections and commits a row in
 the same transaction: its NOTIFY is lost, and the row must appear on the reload the gateway runs
 when LISTEN is confirmed again, well before `reload_interval`.
+Scenarios 13, 14 and 16 pick the listening connections by their last statement (`LISTENER`) and first occupy
+the gateways' pools with requests, up to 32 a gateway: `--pg` must be a role allowed to `LOCK oauth2.audience` and to signal the gateways' backends.
 Scenario 11 (`--peer`, `--pg`) needs the two gateways to run under ONE pid — each in a PID namespace of
 its own (a container each: `run11.sh` next to the test's `run.sh`), with the network shared. With
 different `NODE_NAME`s an instance registered on one of them must stay `ready` over three reloads, with
@@ -89,6 +91,7 @@ import uuid
 os.environ["NO_PROXY"] = os.environ["no_proxy"] = "127.0.0.1,localhost"
 
 import collections  # noqa: E402
+import concurrent.futures  # noqa: E402
 import requests  # noqa: E402
 import websockets  # noqa: E402
 
@@ -97,6 +100,13 @@ RELOAD = 5  # reload_interval of both gateways (scenario 10: sweep, reload, re-a
 
 
 SECRET = None   # audience secret — used to re-sign an expired token in scenario 9
+CLIENT_ID = None
+
+# How a listening connection looks in pg_stat_activity, which keeps a session's last statement only:
+# the pool sends a new listener set_config('idle_session_timeout') right behind its LISTENs and
+# repeats it as the probe. An idle pool connection is probed with the same statement, so
+# occupy_pools() goes before every use. Anchored at the start: the stub's own queries hold the words.
+LISTENER = "(query LIKE 'LISTEN%%' OR query LIKE 'SELECT set_config(''idle_session_timeout''%%')"
 
 
 class Fail(Exception):
@@ -116,6 +126,42 @@ def token(gw, client_id, secret):
     }, timeout=5)
     r.raise_for_status()
     return r.json()["access_token"]
+
+
+async def occupy_pools(pg_dsn, *gws):
+    """Gives the gateways' pool connections requests to run, so that they do not look like listeners.
+
+    A token request with a wrong secret reads oauth2.audience and opens no session. While the table
+    is locked each request holds a connection of its own, up to 32 a gateway; the role of pg_dsn
+    must be allowed to LOCK it.
+    """
+    import psycopg2
+    urls = [f"{gw}/oauth2/token" for gw in gws if gw] * 32
+    data = {"grant_type": "client_credentials", "client_id": CLIENT_ID, "client_secret": "wrong"}
+    loop = asyncio.get_running_loop()
+    lock = psycopg2.connect(pg_dsn)
+    with concurrent.futures.ThreadPoolExecutor(len(urls)) as threads:
+        try:
+            try:
+                c = lock.cursor()
+                c.execute("SET LOCAL lock_timeout = '5s'")
+                c.execute("LOCK TABLE oauth2.audience IN ACCESS EXCLUSIVE MODE")
+            except psycopg2.Error as e:
+                raise Fail(f"oauth2.audience not locked: {str(e).strip()}")
+            calls = [loop.run_in_executor(threads, lambda u=u: requests.post(u, data=data, timeout=10))
+                     for u in urls]
+            await asyncio.sleep(1)
+        finally:
+            lock.close()
+        statuses = {r.status_code for r in await asyncio.gather(*calls)}
+    if statuses != {401}:
+        raise Fail(f"warm-up token requests answered {sorted(statuses)}, not 401 from the database")
+
+
+def kill_listeners(c):
+    c.execute("SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity"
+              " WHERE datname = current_database() AND pid <> pg_backend_pid() AND " + LISTENER)
+    return c.fetchone()[0]
 
 
 def call(a, p=None, u=None):
@@ -1120,7 +1166,7 @@ async def scenario_fresh_worker(gw, tok, peer, peer_master):
         await echo.stop()
 
 
-async def scenario_listen_lost(gw, tok, pg_dsn):
+async def scenario_listen_lost(gw, tok, peer, pg_dsn):
     print("13. LISTEN lost: a row whose NOTIFY never reached the listener is found by the reload on re-LISTEN, not a reload_interval later")
     if not pg_dsn:
         print("  [skip] needs --pg")
@@ -1133,6 +1179,7 @@ async def scenario_listen_lost(gw, tok, pg_dsn):
         for n in range(3):
             name = f"lost{n}"
             names.append(name)
+            await occupy_pools(pg_dsn, gw, peer)
             c = pg.cursor()
             c.execute("BEGIN")
             # No NOTIFY at all where the role may do it (triggers off for this transaction): the
@@ -1148,9 +1195,7 @@ async def scenario_listen_lost(gw, tok, pg_dsn):
                 c.execute("ROLLBACK TO SAVEPOINT s")
                 silent = False
             if not silent:
-                c.execute("SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity"
-                          " WHERE datname = current_database() AND query ILIKE 'LISTEN%%' AND pid <> pg_backend_pid()")
-                killed = c.fetchone()[0]
+                killed = kill_listeners(c)
             c.execute("INSERT INTO gateway.node (module, instance, version, address, prefixes, state, capacity, worker)"
                       " VALUES ('lost', %s, '0', %s, ARRAY[%s], 'ready', 1, NULL)"
                       " ON CONFLICT (module, instance) DO UPDATE SET state = 'ready', worker = NULL, seen = now()",
@@ -1161,9 +1206,7 @@ async def scenario_listen_lost(gw, tok, pg_dsn):
                 # back within milliseconds re-reads before the COMMIT is visible (the WAL flush),
                 # and a row with no NOTIFY committed after the re-LISTEN is a case only the
                 # periodic reload covers — not the lost NOTIFY this scenario is about.
-                c.execute("SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity"
-                          " WHERE datname = current_database() AND query ILIKE 'LISTEN%%' AND pid <> pg_backend_pid()")
-                killed = c.fetchone()[0]
+                killed = kill_listeners(c)
             check(killed >= 2, f"round {n + 1}: the listeners of both gateways killed ({killed}; NOTIFY {'suppressed' if silent else 'sent'})")
             t0 = time.time()
             while time.time() - t0 < RELOAD and listing(gw, tok).get(("lost", name), {}).get("state") != "ready":
@@ -1179,7 +1222,7 @@ async def scenario_listen_lost(gw, tok, pg_dsn):
         pg.close()
 
 
-async def scenario_prefix_handoff(gw, tok, pg_dsn):
+async def scenario_prefix_handoff(gw, tok, peer, pg_dsn):
     print("14. prefix handoff: a reload admits the new owner of a prefix whose old owner the same snapshot shows gone")
     if not pg_dsn:
         print("  [skip] needs --pg")
@@ -1202,6 +1245,7 @@ async def scenario_prefix_handoff(gw, tok, pg_dsn):
         check(listing(gw, tok).get(("hob", "b1"), {}).get("state") == "ready", "old owner hob/b1 mirrored")
 
         # The handoff with both NOTIFYs lost: old owner offline, new owner ready — seen only by a reload.
+        await occupy_pools(pg_dsn, gw, peer)
         c = pg.cursor()
         c.execute("BEGIN")
         try:
@@ -1214,9 +1258,7 @@ async def scenario_prefix_handoff(gw, tok, pg_dsn):
         c.execute(upsert, ("hoa", "a1", "127.0.0.1:18191", prefix))
         c.execute("COMMIT")
         # A reload now: re-LISTEN re-reads at once (3b), no waiting for reload_interval.
-        c.execute("SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity"
-                  " WHERE datname = current_database() AND query ILIKE 'LISTEN%%' AND pid <> pg_backend_pid()")
-        killed = c.fetchone()[0]
+        killed = kill_listeners(c)
         check(killed >= 1, f"listeners killed ({killed}) — a reload follows")
         t0 = time.time()
         while time.time() - t0 < RELOAD and listing(gw, tok).get(("hoa", "a1"), {}).get("state") != "ready":
@@ -1230,15 +1272,14 @@ async def scenario_prefix_handoff(gw, tok, pg_dsn):
         async def silent_then_reload(rows_, canary):
             # rows_ written with no NOTIFY, plus a canary row only a reload can bring; returns once
             # the canary is mirrored — i.e. a reload has run over this snapshot.
+            await occupy_pools(pg_dsn, gw, peer)
             c.execute("BEGIN")
             c.execute("SET LOCAL session_replication_role = replica")
             for r in rows_:
                 c.execute(upsert, r)
             c.execute(upsert, ("hod", canary, "127.0.0.1:18199", f"/api/v2/{canary}"))
             c.execute("COMMIT")
-            c.execute("SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity"
-                      " WHERE datname = current_database() AND query ILIKE 'LISTEN%%' AND pid <> pg_backend_pid()")
-            n = c.fetchone()[0]
+            n = kill_listeners(c)
             check(n >= 1, f"listeners killed ({n}) — a reload follows")
             t = time.time()
             while time.time() - t < RELOAD and listing(gw, tok).get(("hod", canary), {}).get("state") != "ready":
@@ -1488,8 +1529,9 @@ async def scenario_statement_lost(gw, tok, peer, pg_dsn, pg_container, peer_mast
         # depend on whose they are.
         c = pg.cursor()
         c.execute("SELECT pid FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid()"
-                  " AND usename = (SELECT usename FROM pg_stat_activity WHERE query ILIKE 'LISTEN%%' LIMIT 1)"
-                  " AND query NOT ILIKE 'LISTEN%%' AND backend_type = 'client backend'")
+                  " AND usename = (SELECT usename FROM pg_stat_activity WHERE datname = current_database()"
+                  " AND pid <> pg_backend_pid() AND " + LISTENER + " LIMIT 1)"
+                  " AND NOT " + LISTENER + " AND backend_type = 'client backend'")
         return [str(r[0]) for r in c.fetchall()]
 
     def children():
@@ -1531,12 +1573,26 @@ async def scenario_statement_lost(gw, tok, peer, pg_dsn, pg_container, peer_mast
         # then terminated: the statement was sent whole, and the connection is lost before an answer.
         # Sent again (if_lost), it reaches the holder and the module answers: 200. Reported instead
         # (PgRetry::never), the peer answers 503 "the database refused the command" at once.
+        await occupy_pools(pg_dsn, gw, peer)
+        c = pg.cursor()
+        c.execute("SELECT count(*) FROM pg_stat_activity WHERE datname = current_database()"
+                  " AND pid <> pg_backend_pid() AND " + LISTENER)
+        listeners = c.fetchone()[0]
+        check(listeners >= 2, f"the listeners of both gateways found ({listeners}) — left running")
         stopped = pool_backends()
+        check(len(stopped) >= 1, f"pool connections to stop found ({len(stopped)})")
         in_container("kill", "-STOP", *stopped)
         sent = time.monotonic()
         try:
             fut = loop.run_in_executor(None, lambda: requests.post(f"{peer}/gateway/lost16/l1/ping", headers=hdrs, timeout=12))
             await asyncio.sleep(0.5)
+            try:
+                early = await rx(ws, timeout=0.2)
+                while not (early.get("t") == 2 and early.get("a") == "/ping"):
+                    early = await rx(ws, timeout=0.2)
+            except asyncio.TimeoutError:
+                early = None
+            check(early is None, "no command reached the module while the pool was stopped")
             pg.cursor().execute("SELECT count(pg_terminate_backend(p::int)) FROM unnest(%s::text[]) p", (stopped,))
         finally:
             in_container("kill", "-CONT", *stopped)
@@ -2235,8 +2291,8 @@ async def main():
     if not secret:
         print("no secret: --client-secret-file or GATEWAY_CLIENT_SECRET", file=sys.stderr)
         return 2
-    global SECRET
-    SECRET = secret
+    global SECRET, CLIENT_ID
+    SECRET, CLIENT_ID = secret, args.client_id
     tok = token(args.gateway, args.client_id, secret)
     print(f"token obtained ({len(tok)} chars), audience {args.client_id}")
     scenarios = [scenario_register_ok, scenario_register_errors, scenario_auth, scenario_clock,
@@ -2245,8 +2301,8 @@ async def main():
                  lambda gw, tok: scenario_mirror(gw, tok, args.peer, args.pg),
                  lambda gw, tok: scenario_same_identity(gw, tok, args.peer, args.pg),
                  lambda gw, tok: scenario_fresh_worker(gw, tok, args.peer, args.peer_master_pid),
-                 lambda gw, tok: scenario_listen_lost(gw, tok, args.pg),
-                 lambda gw, tok: scenario_prefix_handoff(gw, tok, args.pg),
+                 lambda gw, tok: scenario_listen_lost(gw, tok, args.peer, args.pg),
+                 lambda gw, tok: scenario_prefix_handoff(gw, tok, args.peer, args.pg),
                  lambda gw, tok: scenario_commands_relayed(gw, tok, args.peer, args.pg, args.pg_container),
                  lambda gw, tok: scenario_statement_lost(gw, tok, args.peer, args.pg, args.pg_container,
                                                          args.peer_master_pid),
