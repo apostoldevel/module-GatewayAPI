@@ -1072,6 +1072,7 @@ void GatewayAPI::handle_register(const std::shared_ptr<Node>& node, const std::s
     inst.prefixes  = std::move(prefixes);
     inst.capacity  = capacity;
     inst.state     = "ready";
+    inst.announced_overloaded = false;
     inst.reported_in_flight = 0;
     inst.load      = 0.0;
     inst.conn_errors = 0;
@@ -1128,8 +1129,10 @@ void GatewayAPI::handle_heartbeat(const std::shared_ptr<Node>& node, const std::
     inst->reported_in_flight = p["in_flight"].get<int>();
     if (p.contains("load") && p["load"].is_number()) inst->load = p["load"].get<double>();
     inst->conn_errors = 0;   // the passive counter resets on a heartbeat as on a good answer
+    // Back to what the module announced last: it says `overloaded` once, and
+    // `ready` here would put a full instance back in rotation.
     if (inst->state == "suspect")
-        set_state(*inst, "ready", "heartbeat");
+        set_state(*inst, inst->announced_overloaded ? "overloaded" : "ready", "heartbeat");
 
     send_call_result(*node->ws, u, {{"state", inst->state}});
 }
@@ -1153,6 +1156,7 @@ void GatewayAPI::handle_status(const std::shared_ptr<Node>& node, const std::str
         send_call_error(*node->ws, u, 409, "draining is irreversible; unregister and register again");
         return;
     }
+    inst->announced_overloaded = state == "overloaded";
     if (inst->state != state)
         set_state(*inst, state, fmt::format("status{}", p.contains("reason") && p["reason"].is_string()
                                                         ? ": " + p["reason"].get<std::string>() : ""));

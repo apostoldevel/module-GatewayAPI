@@ -113,7 +113,7 @@ The reply **is** `ready` — no separate `/status ready` is needed:
 
 Every `heartbeat_interval` seconds (±20 %), the first within one interval of the `/register` reply. `p`: `in_flight` (int ≥ 0, required), `load` (number 0..1, optional). Reply: CALLRESULT `{"state": "<state as the gateway sees it>"}`.
 
-A heartbeat faster than `heartbeat_interval / 2` — measured from the previous **accepted** heartbeat — is answered `429` and dropped. The module sends heartbeats regardless of the replies; after **two unanswered in a row** it closes the socket itself (`4001`) and reconnects. Seeing `suspect` in the reply it does nothing (the next heartbeat returns it to `ready`); seeing `offline` it reconnects.
+A heartbeat faster than `heartbeat_interval / 2` — measured from the previous **accepted** heartbeat — is answered `429` and dropped. The module sends heartbeats regardless of the replies; after **two unanswered in a row** it closes the socket itself (`4001`) and reconnects. Seeing `suspect` in the reply it does nothing (the next heartbeat returns it to `ready`, or to `overloaded` if that is what it announced last); seeing `offline` it reconnects.
 
 ### `/status` — module → gateway
 
@@ -168,10 +168,10 @@ Instance states
 
 | State | In rotation | Set by |
 |-------|:-----------:|--------|
-| `ready` | yes | the `/register` reply; any `/heartbeat` from `suspect`; `/status ready` from `overloaded` |
+| `ready` | yes | the `/register` reply; `/heartbeat` from `suspect`, unless the module last announced `overloaded`; `/status ready` from `overloaded` |
 | `suspect` | no | `now − last_heartbeat ≥ suspect_after × heartbeat_interval` — by the clock, not by a counter; or **5 consecutive connection failures** on the data plane (per worker; the counter resets on a successful answer or a heartbeat) |
 | `draining` | no | `/status draining`; irreversible on this socket |
-| `overloaded` | no | `/status overloaded`; until `/status ready` |
+| `overloaded` | no | `/status overloaded`; until `/status ready`. A `/heartbeat` from `suspect` returns here when this was the last announcement |
 | `offline` | no | `≥ offline_after × heartbeat_interval` of silence → close `4000`; `/unregister`; any disconnect — at once; the gateway stops — at once; the sweep of a dead worker's rows |
 
 Windows: a frame is answered within 5 s (both sides); `draining` accepted → every worker has stopped routing to the instance within **≤ 1 s** (`NOTIFY`) or, if a notification is lost, within `reload_interval`. A row nobody has touched for `(offline_after + 1) × heartbeat_interval` is swept to `offline` by any worker.

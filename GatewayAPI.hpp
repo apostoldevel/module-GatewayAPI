@@ -106,6 +106,7 @@ public:
         std::vector<std::string> prefixes;
         int         capacity{0};
         std::string state{"ready"};   // ready | draining | overloaded | suspect | offline
+        bool        announced_overloaded{false};   // the module's last /status on this socket: what a heartbeat returns `suspect` to
         int         reported_in_flight{0};
         double      load{0.0};
         int         in_flight{0};     // local counter of THIS worker (data plane)
