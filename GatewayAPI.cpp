@@ -1243,6 +1243,7 @@ void GatewayAPI::reply_refused(HttpResponse& resp, const Refusal& refusal)
             slug  = status == 401 ? "token-expired" : "refresh-refused";
             title = status == 401 ? "Unauthorized" : "Refresh Refused";
             break;
+        case Kind::queue:          slug = "database-unavailable"; title = "Service Unavailable"; break;
         case Kind::internal:       slug = "internal";      title = "Internal Server Error"; break;
         case Kind::malformed:      slug = "bad-request";   title = "Bad Request"; break;
         case Kind::forbidden:      slug = "forbidden";     title = "Forbidden"; break;
@@ -1404,7 +1405,10 @@ void GatewayAPI::v1_finish(HttpResponse& r, std::string_view source, std::string
     check_pg_error(source, message, id);
 
     std::string type;
-    if (!id.empty())
+    if (PgPool::queue_rejected(source)) {
+        type = "urn:apostol:gateway:database-unavailable";
+        message = "Service temporarily unavailable.";
+    } else if (!id.empty())
         type = "urn:apostol:error:" + id;       // the catalogue identifier, as the go-platform host gives it
     else if (status < 500)
         type = "urn:apostol:error:raise";       // a refusal without an identifier
