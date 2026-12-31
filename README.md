@@ -281,6 +281,8 @@ Connect: `connect_timeout_ms` (1 s). Answer, from sending the request to the las
 
 **Exactly one retry, on another `ready` instance, only when the connection was not established** (refused or timed out on connect) — not a byte of the request has left. Once sent, never retried: the module may have executed it; a broken connection or a timed-out answer is `502` / `504`, and idempotency of `POST` is the caller's `Idempotency-Key`, not a retry. No other instance → `502`. A connection failure counts towards the passive check (5 → `suspect`).
 
+**Sign-out.** `POST /api/v2/me/signout` (and a path of `v1_routes` containing `/sign/out`) ends the caller's session, and its answer erases the credential cookies whatever the outcome. A module's `503` of type `urn:apostol:error:database-unavailable` says that its transaction did not start and nothing was executed: the gateway sends the sign-out again once a second, within 10 s of its arrival, to an instance that is ready by then, and passes the `503` on when the time is over. The rules are those of `AppServer` (its README, *Sign-out*); no other answer is repeated.
+
 Mirror
 -
 

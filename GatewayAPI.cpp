@@ -1252,6 +1252,16 @@ void GatewayAPI::reply_refused(HttpResponse& resp, const Refusal& refusal)
     reply_problem(resp, status, slug, title, refusal.message, refusal.path);
 }
 
+bool GatewayAPI::is_sign_out(std::string_view method, std::string_view path) const
+{
+    // The operation of the go-platform host's `current` module. POST only: the
+    // origin of a GET is not checked, and its answer must not erase cookies.
+    if (path == "/api/v2/me/signout")
+        return method == "POST";
+    return AppServer::is_sign_out(method, path) &&
+           std::find(v1_routes_.begin(), v1_routes_.end(), path) != v1_routes_.end();
+}
+
 bool GatewayAPI::is_guest_request(const HttpRequest& req) const
 {
     if (std::find(guest_routes_.begin(), guest_routes_.end(), req.path) == guest_routes_.end())
@@ -1490,7 +1500,7 @@ void GatewayAPI::forward_to(Instance& inst, HttpRequest up, std::shared_ptr<Http
     };
 
     upstream.proxy->forward(*up_ptr,
-        [this, conn, ctx, service_guest, path, request_id, settle, origin = up_ptr->header("Origin")](const HttpResponse& from_module) {
+        [this, conn, ctx, service_guest, path, request_id, settle, up_ptr](const HttpResponse& from_module) {
             if (auto* i = settle()) i->conn_errors = 0;   // a successful answer resets the passive counter
             // The guest session handler replaces a 401 and retires the session.
             // Other guest answers must pass validation before shaping.
@@ -1509,10 +1519,18 @@ void GatewayAPI::forward_to(Instance& inst, HttpRequest up, std::shared_ptr<Http
                         r.del_header(name);
             }
             shape_downstream(r, request_id);
-            expose_headers(r, origin);
-            apply_refresh_cookies(r, ctx);
+            expose_headers(r, up_ptr->header("Origin"));
+            finish_cookies(r, ctx);
             if (ctx.finish) ctx.finish(r, {});
-            conn->send_response(r);
+            // A sign-out whose transaction did not start is sent again, to
+            // whichever instance is ready by then; the module's refusal goes
+            // out once the time for that has passed.
+            if (ctx.sign_out && not_started(from_module) &&
+                ctx.sign_out->retry(
+                    [this, conn, ctx, request_id, up_ptr] { repeat_sign_out(up_ptr, conn, ctx, request_id); },
+                    [conn, ctx, r]() mutable { send_answer(conn, ctx, r); }))
+                return;
+            send_answer(conn, ctx, r);
         },
         [this, conn, ctx, service_guest, request_id, settle, up_ptr, module, instance, address, path, attempt](const HttpProxy::ForwardFailure& f) {
             auto* i = settle();
@@ -1533,8 +1551,17 @@ void GatewayAPI::forward_to(Instance& inst, HttpRequest up, std::shared_ptr<Http
                         return;
                     }
                 }
-                answer_problem(conn, ctx, 502, "upstream-error", "Bad Gateway",
-                               fmt::format("no instance reachable: {}", why), path, request_id);
+                const auto unreachable = [this, conn, ctx, path, request_id, why] {
+                    answer_problem(conn, ctx, 502, "upstream-error", "Bad Gateway",
+                                   fmt::format("no instance reachable: {}", why), path, request_id);
+                };
+                // A sign-out already waiting goes on: nothing was sent this time either.
+                if (ctx.sign_out && ctx.sign_out->waiting() &&
+                    ctx.sign_out->retry(
+                        [this, conn, ctx, request_id, up_ptr] { repeat_sign_out(up_ptr, conn, ctx, request_id); },
+                        unreachable))
+                    return;
+                unreachable();
                 return;
             }
             // Sent — the module may have executed it; never retried.
@@ -1549,6 +1576,22 @@ void GatewayAPI::forward_to(Instance& inst, HttpRequest up, std::shared_ptr<Http
         });
 }
 
+void GatewayAPI::repeat_sign_out(std::shared_ptr<const HttpRequest> up, std::shared_ptr<HttpConnection> conn,
+                                 const ExecContext& ctx, std::string request_id)
+{
+    bool covered = false;
+    if (auto* inst = pick_instance(up->path, {}, covered)) {
+        forward_to(*inst, *up, std::move(conn), ctx, /*service_guest=*/false, std::move(request_id), 1);
+        return;
+    }
+    const auto miss = [this, up, conn, ctx, request_id, covered] {
+        answer_problem(conn, ctx, 503, miss_slug(covered), "Service Unavailable", miss_detail(covered),
+                       up->path, request_id, /*retry_after=*/true);
+    };
+    if (!ctx.sign_out->retry([this, up, conn, ctx, request_id] { repeat_sign_out(up, conn, ctx, request_id); }, miss))
+        miss();
+}
+
 void GatewayAPI::answer_problem(const std::shared_ptr<HttpConnection>& conn, const ExecContext& ctx,
                                 int status, std::string_view slug, std::string_view title,
                                 std::string_view detail, std::string_view path,
@@ -1557,8 +1600,19 @@ void GatewayAPI::answer_problem(const std::shared_ptr<HttpConnection>& conn, con
     HttpResponse r;
     reply_problem(r, status, slug, title, detail, path, request_id);
     if (retry_after) r.set_header("Retry-After", "1");
-    apply_refresh_cookies(r, ctx);   // a refresh that happened is not lost on a 5xx
-    conn->send_response(r);
+    finish_cookies(r, ctx);   // a refresh that happened is not lost on a 5xx
+    send_answer(conn, ctx, r);
+}
+
+bool GatewayAPI::not_started(const HttpResponse& response)
+{
+    if (response.status_code() != 503) return false;
+    // The body as it would go on the wire: a response has no other reader.
+    const auto wire = response.serialize();
+    const auto head = wire.find("\r\n\r\n");
+    if (head == std::string::npos) return false;
+    const auto problem = json::parse(std::string_view(wire).substr(head + 4), nullptr, /*allow_exceptions=*/false);
+    return problem.is_object() && str_or(problem, "type", {}) == "urn:apostol:error:database-unavailable";
 }
 
 std::string_view GatewayAPI::miss_detail(bool covered)
@@ -1792,6 +1846,9 @@ void GatewayAPI::refresh_guest_token()
 
 void GatewayAPI::on_stop()
 {
+    // Before the upstreams go: a waiting sign-out would be forwarded again.
+    stop_sign_outs();
+
     db_platform::close_session(db_, guest_token_->token(), &log_, "GatewayAPI");
     guest_token_->invalidate();
 

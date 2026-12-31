@@ -143,6 +143,10 @@ protected:
     /// by AppServer and still maps to token-expired for overrides).
     void reply_refused(HttpResponse& resp, const Refusal& refusal) override;
 
+    /// The module path that ends the session of its Bearer, or a sign-out
+    /// served as an API v1 route.
+    bool is_sign_out(std::string_view method, std::string_view path) const override;
+
 private:
     // ── One WebSocket connection = one node ────────────────────────────────
 
@@ -210,6 +214,9 @@ private:
     Upstream& upstream_for(const Instance& inst);
     void forward_to(Instance& inst, HttpRequest up, std::shared_ptr<HttpConnection> conn,
                     const ExecContext& ctx, bool service_guest, std::string request_id, int attempt);
+    /// Sends a waiting sign-out again; with no instance ready it goes on waiting.
+    void repeat_sign_out(std::shared_ptr<const HttpRequest> up, std::shared_ptr<HttpConnection> conn,
+                         const ExecContext& ctx, std::string request_id);
     void answer_problem(const std::shared_ptr<HttpConnection>& conn, const ExecContext& ctx,
                         int status, std::string_view slug, std::string_view title,
                         std::string_view detail, std::string_view path,
@@ -439,6 +446,9 @@ private:
     static bool parse_control_path(std::string_view path, std::string_view control_path,
                                    std::string& module, std::string& instance,
                                    std::string& command);
+    /// A module's answer that says its transaction did not start: nothing was
+    /// executed and the request may be repeated.
+    static bool not_started(const HttpResponse& response);
     static std::string_view miss_detail(bool covered);
     static std::string_view miss_slug(bool covered);
     static bool valid_name(std::string_view s);
