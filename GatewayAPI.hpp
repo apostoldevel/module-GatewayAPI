@@ -147,6 +147,10 @@ protected:
     /// served as an API v1 route.
     bool is_sign_out(std::string_view method, std::string_view path) const override;
 
+    /// False for a request that carries a credential cookie and whose Origin
+    /// (or, without one, Referer) is not allowed to act with credentials.
+    bool sign_out_allowed(const HttpRequest& req) const;
+
 private:
     // ── One WebSocket connection = one node ────────────────────────────────
 
@@ -214,6 +218,13 @@ private:
     Upstream& upstream_for(const Instance& inst);
     void forward_to(Instance& inst, HttpRequest up, std::shared_ptr<HttpConnection> conn,
                     const ExecContext& ctx, bool service_guest, std::string request_id, int attempt);
+    /// A sign-out with an access token: without one a module has no session to
+    /// close, and the request does not take a waiting place.
+    static bool may_repeat(const ExecContext& ctx);
+    /// No instance can take the request: 503, or 404 when no prefix covers the
+    /// path. A sign-out waits for an instance first.
+    void no_instance(std::shared_ptr<const HttpRequest> up, std::shared_ptr<HttpConnection> conn,
+                     const ExecContext& ctx, std::string request_id, bool covered);
     /// Sends a waiting sign-out again; with no instance ready it goes on waiting.
     void repeat_sign_out(std::shared_ptr<const HttpRequest> up, std::shared_ptr<HttpConnection> conn,
                          const ExecContext& ctx, std::string request_id);

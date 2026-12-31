@@ -1254,12 +1254,43 @@ void GatewayAPI::reply_refused(HttpResponse& resp, const Refusal& refusal)
 
 bool GatewayAPI::is_sign_out(std::string_view method, std::string_view path) const
 {
-    // The operation of the go-platform host's `current` module. POST only: the
-    // origin of a GET is not checked, and its answer must not erase cookies.
+    // The operation of the go-platform host's `current` module is a POST.
     if (path == "/api/v2/me/signout")
         return method == "POST";
     return AppServer::is_sign_out(method, path) &&
            std::find(v1_routes_.begin(), v1_routes_.end(), path) != v1_routes_.end();
+}
+
+// The cookies that carry a session, a user's or a service one.
+static bool has_credential_cookie(const HttpRequest& req)
+{
+    return std::any_of(req.cookies.begin(), req.cookies.end(), [](const auto& cookie) {
+        const auto& name = cookie.first;
+        return name == "__Secure-AT" || name == "__Secure-RT" ||
+               name == "__Secure-SAT" || name == "__Secure-SRT" || name == "__Host-SID";
+    });
+}
+
+bool GatewayAPI::may_repeat(const ExecContext& ctx)
+{
+    return ctx.sign_out && ctx.auth_type == AuthType::bearer;
+}
+
+bool GatewayAPI::sign_out_allowed(const HttpRequest& req) const
+{
+    if (!has_credential_cookie(req))
+        return true;
+
+    if (const auto origin = req.header("Origin"); !origin.empty())
+        return is_origin_credentialed(origin);
+
+    // Native clients and scripts send neither header.
+    const std::string referer(req.header("Referer"));
+    if (referer.empty())
+        return true;
+    const auto scheme = referer.find("://");
+    return scheme != std::string::npos &&
+           is_origin_credentialed(std::string_view(referer).substr(0, referer.find_first_of("/?#", scheme + 3)));
 }
 
 bool GatewayAPI::is_guest_request(const HttpRequest& req) const
@@ -1278,11 +1309,7 @@ bool GatewayAPI::is_guest_request(const HttpRequest& req) const
         if (::strcasecmp(name.c_str(), "Cookie") == 0 && ++cookie_headers > 1)
             return false;
     }
-    return std::none_of(req.cookies.begin(), req.cookies.end(), [](const auto& cookie) {
-        const auto& name = cookie.first;
-        return name == "__Secure-AT" || name == "__Secure-RT" ||
-               name == "__Secure-SAT" || name == "__Secure-SRT" || name == "__Host-SID";
-    });
+    return !has_credential_cookie(req);
 }
 
 void GatewayAPI::guest_unavailable(HttpResponse& resp, std::string_view path, std::string_view request_id)
@@ -1297,6 +1324,17 @@ void GatewayAPI::execute(const HttpRequest& req, std::shared_ptr<HttpConnection>
                          const ExecContext& incoming, std::string_view method,
                          const std::string& payload, const ResultShaping& shaping)
 {
+    // The answer of a sign-out erases every credential cookie, whichever of them
+    // the request was authorised by, if any.
+    if (incoming.sign_out && !sign_out_allowed(req)) {
+        HttpResponse r;
+        reply_refused(r, {Refusal::Kind::forbidden, HttpStatus::forbidden, {},
+                          "The request comes from an origin that is not allowed.", {}, req.path});
+        apply_refresh_cookies(r, incoming);   // refused, so a new pair is kept, not erased
+        send_answer(conn, incoming, r);
+        return;
+    }
+
     ExecContext ctx = incoming;
     const bool service_guest = ctx.auth_type == AuthType::none && is_guest_request(req);
     if (service_guest) {
@@ -1342,17 +1380,8 @@ void GatewayAPI::execute(const HttpRequest& req, std::shared_ptr<HttpConnection>
     bool covered = false;
     auto* inst = pick_instance(req.path, {}, covered);
     if (!inst) {
-        // Before the first reload the table holds only this worker's own
-        // sockets: a path no prefix covers yet may well be served by an
-        // instance of another worker — a fresh worker (a restart by the
-        // master, SIGHUP) would answer 404 for a second or two. Not yet known
-        // is 503 + Retry-After, like a route with nothing ready — under a slug
-        // of its own, routes-loading: a client
-        // branches on type, not on detail.
-        if (covered || !table_loaded_)
-            answer_problem(conn, ctx, 503, miss_slug(covered), "Service Unavailable", miss_detail(covered), req.path, request_id, /*retry_after=*/true);
-        else
-            answer_problem(conn, ctx, 404, "no-route", "Not Found", "no prefix covers the path", req.path, request_id);
+        no_instance(std::make_shared<const HttpRequest>(std::move(up)), std::move(conn), ctx,
+                    std::move(request_id), covered);
         return;
     }
     forward_to(*inst, std::move(up), std::move(conn), ctx, service_guest, std::move(request_id), 1);
@@ -1525,7 +1554,7 @@ void GatewayAPI::forward_to(Instance& inst, HttpRequest up, std::shared_ptr<Http
             // A sign-out whose transaction did not start is sent again, to
             // whichever instance is ready by then; the module's refusal goes
             // out once the time for that has passed.
-            if (ctx.sign_out && not_started(from_module) &&
+            if (may_repeat(ctx) && not_started(from_module) &&
                 ctx.sign_out->retry(
                     [this, conn, ctx, request_id, up_ptr] { repeat_sign_out(up_ptr, conn, ctx, request_id); },
                     [conn, ctx, r]() mutable { send_answer(conn, ctx, r); }))
@@ -1538,8 +1567,11 @@ void GatewayAPI::forward_to(Instance& inst, HttpRequest up, std::shared_ptr<Http
             if (!f.request_sent) {
                 // Connect refused / timed out: nothing reached the module. Passive check:
                 // passive check — k_passive_errors in a row take it out of
-                // rotation; one retry, on another ready instance.
-                if (i && ++i->conn_errors >= k_passive_errors && i->state == "ready")
+                // rotation; one retry, on another ready instance. The repeats of
+                // a waiting sign-out are not counted: one client's request must
+                // not take an instance out of rotation.
+                const bool repeated = ctx.sign_out && ctx.sign_out->waiting();
+                if (i && !repeated && ++i->conn_errors >= k_passive_errors && i->state == "ready")
                     set_state(*i, "suspect", fmt::format("{} connect failures", i->conn_errors));
                 log_.warn("GatewayAPI: {}/{} {}: connect failed ({}), attempt {} (rid {})", module, instance, address, why, attempt, request_id);
                 if (attempt == 1) {
@@ -1555,8 +1587,8 @@ void GatewayAPI::forward_to(Instance& inst, HttpRequest up, std::shared_ptr<Http
                     answer_problem(conn, ctx, 502, "upstream-error", "Bad Gateway",
                                    fmt::format("no instance reachable: {}", why), path, request_id);
                 };
-                // A sign-out already waiting goes on: nothing was sent this time either.
-                if (ctx.sign_out && ctx.sign_out->waiting() &&
+                // Nothing was sent: a sign-out waits for an instance that answers.
+                if (may_repeat(ctx) &&
                     ctx.sign_out->retry(
                         [this, conn, ctx, request_id, up_ptr] { repeat_sign_out(up_ptr, conn, ctx, request_id); },
                         unreachable))
@@ -1584,12 +1616,31 @@ void GatewayAPI::repeat_sign_out(std::shared_ptr<const HttpRequest> up, std::sha
         forward_to(*inst, *up, std::move(conn), ctx, /*service_guest=*/false, std::move(request_id), 1);
         return;
     }
+    no_instance(std::move(up), std::move(conn), ctx, std::move(request_id), covered);
+}
+
+void GatewayAPI::no_instance(std::shared_ptr<const HttpRequest> up, std::shared_ptr<HttpConnection> conn,
+                             const ExecContext& ctx, std::string request_id, bool covered)
+{
     const auto miss = [this, up, conn, ctx, request_id, covered] {
-        answer_problem(conn, ctx, 503, miss_slug(covered), "Service Unavailable", miss_detail(covered),
-                       up->path, request_id, /*retry_after=*/true);
+        // Before the first reload the table holds only this worker's own
+        // sockets: a path no prefix covers yet may well be served by an
+        // instance of another worker — a fresh worker (a restart by the
+        // master, SIGHUP) would answer 404 for a second or two. Not yet known
+        // is 503 + Retry-After, like a route with nothing ready — under a slug
+        // of its own, routes-loading: a client
+        // branches on type, not on detail.
+        if (covered || !table_loaded_)
+            answer_problem(conn, ctx, 503, miss_slug(covered), "Service Unavailable", miss_detail(covered),
+                           up->path, request_id, /*retry_after=*/true);
+        else
+            answer_problem(conn, ctx, 404, "no-route", "Not Found", "no prefix covers the path",
+                           up->path, request_id);
     };
-    if (!ctx.sign_out->retry([this, up, conn, ctx, request_id] { repeat_sign_out(up, conn, ctx, request_id); }, miss))
-        miss();
+    if (may_repeat(ctx) &&
+        ctx.sign_out->retry([this, up, conn, ctx, request_id] { repeat_sign_out(up, conn, ctx, request_id); }, miss))
+        return;
+    miss();
 }
 
 void GatewayAPI::answer_problem(const std::shared_ptr<HttpConnection>& conn, const ExecContext& ctx,
